@@ -3,9 +3,6 @@
 # file (or the merged script printed by `rsdb completions bash`) from
 # your bash startup; it overrides clap's `complete -F _rsdb rsdb`.
 
-# Scan the entire command line for --target VAL or --target=VAL, ignoring
-# the word currently under the cursor. Picks up values placed both before
-# and after positional arguments.
 _rsdb_target_from_words() {
     local i word next total=${#COMP_WORDS[@]}
     for (( i=2; i<total; i++ )); do
@@ -57,8 +54,6 @@ _rsdb_complete_local() {
     fi
 }
 
-# Count positional path arguments before COMP_CWORD, skipping the
-# subcommand and any --target/--editor value pairs.
 _rsdb_path_arg_count() {
     local i word skip=0 count=0
     for (( i=2; i<COMP_CWORD; i++ )); do
@@ -88,7 +83,6 @@ _rsdb_dispatch() {
     prev="${COMP_WORDS[COMP_CWORD-1]:-}"
     cmd="${COMP_WORDS[1]:-}"
 
-    # Defer flag value completion to the clap-generated function.
     case "$prev" in
         --target|--editor|--name|--probe-addr|--timeout-ms|--cwd|--timeout-secs|--mode|--max-bytes|--max-depth|--input-file|--encoding|--hash)
             _rsdb "$@"
@@ -96,19 +90,11 @@ _rsdb_dispatch() {
             ;;
     esac
 
-    # Flag name completion → defer to clap.
     if [[ "$cur" == -* ]]; then
         _rsdb "$@"
         return
     fi
 
-    # Path completion is keyed on positional index, not on whether $cur
-    # looks absolute. Push: 1st positional = local source, all later
-    # positionals = remote destination (the multi-source push case is
-    # rare; users tab the destination, then type extra sources by hand).
-    # Pull: inverted. This makes relative remote destinations like
-    # `tmp/foo` or relative local destinations like `./out` complete
-    # correctly without spelling-based heuristics.
     case "$cmd" in
         push)
             n="$(_rsdb_path_arg_count)"
@@ -137,10 +123,9 @@ _rsdb_dispatch() {
     _rsdb "$@"
 }
 
-# clap_complete generates a `_rsdb` function for the binary. If the
-# generated output ever changes that function name, fall back to
-# whatever clap registered instead of replacing it with a wrapper that
-# would call an undefined function on every Tab.
+# Guard: if a future clap_complete drops `_rsdb`, leave clap's own
+# `complete -F` registration in place rather than replace it with a
+# wrapper that would call an undefined function on every Tab.
 if declare -F _rsdb >/dev/null 2>&1; then
     complete -F _rsdb_dispatch -o bashdefault -o default rsdb
 fi

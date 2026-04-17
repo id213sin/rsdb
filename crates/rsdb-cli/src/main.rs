@@ -3744,26 +3744,34 @@ fn install_bash_completion(cmd: &mut clap::Command, bin: &str) -> Result<()> {
     Ok(())
 }
 
-/// Strip every existing rsdb completion block (including orphaned markers)
-/// from `existing` and append the canonical block at the end. Idempotent:
-/// repeated calls converge on the same output.
 fn ensure_bash_completion_block(existing: &str) -> String {
     let mut out = String::new();
+    let mut buffered: Vec<&str> = Vec::new();
     let mut in_block = false;
     for line in existing.lines() {
         let trimmed = line.trim_end();
-        if !in_block && trimmed == BASH_COMPLETION_MARKER_START {
-            in_block = true;
-            continue;
-        }
-        if in_block {
-            if trimmed == BASH_COMPLETION_MARKER_END {
-                in_block = false;
+        if !in_block {
+            if trimmed == BASH_COMPLETION_MARKER_START {
+                in_block = true;
+                buffered.clear();
+                continue;
             }
-            continue;
+            out.push_str(line);
+            out.push('\n');
+        } else if trimmed == BASH_COMPLETION_MARKER_END {
+            in_block = false;
+            buffered.clear();
+        } else {
+            buffered.push(line);
         }
-        out.push_str(line);
-        out.push('\n');
+    }
+    // Orphan start marker: drop the marker itself but re-emit everything
+    // that followed it so unrelated user content is not silently deleted.
+    if in_block {
+        for line in &buffered {
+            out.push_str(line);
+            out.push('\n');
+        }
     }
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
@@ -3772,23 +3780,29 @@ fn ensure_bash_completion_block(existing: &str) -> String {
     out
 }
 
-/// Write `contents` to `path` via a same-directory tempfile + rename so a
-/// crash mid-write cannot leave the destination half-written.
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    let parent = path
+    // Follow symlinks (e.g. `~/.bashrc` managed by a dotfile setup) so we
+    // replace the target file rather than the symlink inode.
+    let real_path = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path)
+            .with_context(|| format!("failed to resolve symlink {}", path.display()))?,
+        _ => path.to_path_buf(),
+    };
+    let parent = real_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| anyhow!("path has no parent directory: {}", path.display()))?;
-    let file_name = path
+        .ok_or_else(|| anyhow!("path has no parent directory: {}", real_path.display()))?;
+    let file_name = real_path
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| anyhow!("path has no file name: {}", path.display()))?;
+        .ok_or_else(|| anyhow!("path has no file name: {}", real_path.display()))?;
     let pid = std::process::id();
     let nano = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
     let temp_path = parent.join(format!(".{file_name}.rsdb-tmp.{pid}.{nano}"));
+    let existing_perms = fs::metadata(&real_path).ok().map(|m| m.permissions());
     {
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -3799,13 +3813,16 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
             format!("failed to write temp file {}", temp_path.display())
         })?;
     }
-    if let Err(err) = fs::rename(&temp_path, path) {
+    if let Some(perms) = existing_perms {
+        let _ = fs::set_permissions(&temp_path, perms);
+    }
+    if let Err(err) = fs::rename(&temp_path, &real_path) {
         let _ = fs::remove_file(&temp_path);
         return Err(err).with_context(|| {
             format!(
                 "failed to rename {} to {}",
                 temp_path.display(),
-                path.display()
+                real_path.display()
             )
         });
     }
@@ -6009,9 +6026,6 @@ mod tests {
 
     #[test]
     fn ensure_bash_completion_block_repairs_orphan_start_marker() {
-        // The bug Codex flagged: the previous installer treated a stray
-        // start marker as "already installed" and left the user with a
-        // permanently broken source block.
         let broken = format!("export FOO=1\n{}\n", BASH_COMPLETION_MARKER_START);
         let updated = ensure_bash_completion_block(&broken);
         assert!(!updated.contains("rsdb-completion.bash") || updated.contains("source "));
@@ -6025,6 +6039,24 @@ mod tests {
             "repaired output must contain the end marker"
         );
         assert!(updated.starts_with("export FOO=1\n"));
+    }
+
+    #[test]
+    fn ensure_bash_completion_block_preserves_content_after_orphan_start() {
+        let broken = format!(
+            "export FOO=1\n{}\nexport BAR=2\nalias g='git status'\n",
+            BASH_COMPLETION_MARKER_START
+        );
+        let updated = ensure_bash_completion_block(&broken);
+        assert!(updated.contains("export FOO=1\n"));
+        assert!(updated.contains("export BAR=2\n"));
+        assert!(updated.contains("alias g='git status'\n"));
+        assert_eq!(
+            updated.matches(BASH_COMPLETION_MARKER_START).count(),
+            1,
+            "orphan start marker drops itself but content after must survive"
+        );
+        assert!(updated.ends_with(BASH_COMPLETION_SOURCE_SNIPPET));
     }
 
     #[test]
@@ -6044,5 +6076,54 @@ mod tests {
         let updated = ensure_bash_completion_block("export FOO=1");
         assert!(updated.starts_with("export FOO=1\n"));
         assert!(updated.ends_with(BASH_COMPLETION_SOURCE_SNIPPET));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_follows_symlink_to_target() {
+        use std::os::unix::fs::symlink;
+        let nano = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("rsdb-symlink-test-{}-{}", std::process::id(), nano));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.txt");
+        let link = dir.join("link.txt");
+        fs::write(&target, b"old").unwrap();
+        symlink(&target, &link).unwrap();
+
+        write_atomic(&link, b"new").unwrap();
+
+        let link_meta = fs::symlink_metadata(&link).unwrap();
+        assert!(
+            link_meta.file_type().is_symlink(),
+            "symlink should remain a symlink after atomic write"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_preserves_existing_file_mode() {
+        let nano = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("rsdb-perms-test-{}-{}", std::process::id(), nano));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("guarded.txt");
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        write_atomic(&path, b"new").unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "permissions on the destination should be preserved");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+
+        fs::remove_dir_all(&dir).ok();
     }
 }
