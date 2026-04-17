@@ -2334,6 +2334,7 @@ where
 
     let mut stdout_open = true;
     let mut stderr_open = true;
+    let mut stdin_err_open = true;
     let mut exit_status = None;
     let mut wait = Box::pin(child.wait());
     let mut stdout_buffer = vec![0_u8; DEFAULT_STREAM_CHUNK_SIZE];
@@ -2341,11 +2342,16 @@ where
 
     while stdout_open || stderr_open || exit_status.is_none() {
         tokio::select! {
-            err = stdin_err_rx.recv() => {
-                if let Some(err) = err {
-                    send_error(&mut writer, request_id, ErrorCode::ExecFailed, err.into()).await?;
-                    writer.flush().await?;
-                    return Ok(());
+            err = stdin_err_rx.recv(), if stdin_err_open => {
+                match err {
+                    Some(err) => {
+                        send_error(&mut writer, request_id, ErrorCode::ExecFailed, err.into()).await?;
+                        writer.flush().await?;
+                        return Ok(());
+                    }
+                    None => {
+                        stdin_err_open = false;
+                    }
                 }
             }
             read = child_stdout.read(&mut stdout_buffer), if stdout_open => {
@@ -2501,14 +2507,20 @@ where
     });
 
     let mut stdout_open = true;
+    let mut stdin_err_open = true;
     let mut wait = Box::pin(child.wait());
     let mut exit_status = None;
 
     while stdout_open || exit_status.is_none() {
         tokio::select! {
-            err = stdin_err_rx.recv() => {
-                if let Some(err) = err {
-                    return Err(err.into());
+            err = stdin_err_rx.recv(), if stdin_err_open => {
+                match err {
+                    Some(err) => {
+                        return Err(err.into());
+                    }
+                    None => {
+                        stdin_err_open = false;
+                    }
                 }
             }
             output = pty_output_rx.recv(), if stdout_open => {
