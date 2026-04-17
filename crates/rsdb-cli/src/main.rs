@@ -3648,6 +3648,7 @@ async fn complete_path_command(target: Option<&str>, partial: &str) -> Result<()
 
 const BASH_COMPLETION_SHIM: &str = include_str!("rsdb-completion-shim.bash");
 const BASH_COMPLETION_MARKER_START: &str = "# >>> rsdb bash completion >>>";
+const BASH_COMPLETION_MARKER_END: &str = "# <<< rsdb bash completion <<<";
 const BASH_COMPLETION_SOURCE_SNIPPET: &str = r#"# >>> rsdb bash completion >>>
 if [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/rsdb/rsdb-completion.bash" ]; then
     source "${XDG_CONFIG_HOME:-$HOME/.config}/rsdb/rsdb-completion.bash"
@@ -3695,6 +3696,7 @@ fn render_completion_script(
 
 fn install_bash_completion(cmd: &mut clap::Command, bin: &str) -> Result<()> {
     let home = env::var_os("HOME")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| anyhow!("HOME must be set to install bash completion"))?;
     let config_home = env::var_os("XDG_CONFIG_HOME")
@@ -3706,7 +3708,7 @@ fn install_bash_completion(cmd: &mut clap::Command, bin: &str) -> Result<()> {
         .with_context(|| format!("failed to create {}", install_dir.display()))?;
     let install_path = install_dir.join("rsdb-completion.bash");
     let script = render_completion_script(clap_complete::Shell::Bash, cmd, bin);
-    fs::write(&install_path, &script)
+    write_atomic(&install_path, &script)
         .with_context(|| format!("failed to write {}", install_path.display()))?;
 
     let bashrc = home.join(".bashrc");
@@ -3716,30 +3718,97 @@ fn install_bash_completion(cmd: &mut clap::Command, bin: &str) -> Result<()> {
     } else {
         String::new()
     };
-
-    let already_sourced = existing
-        .lines()
-        .any(|line| line.trim_end() == BASH_COMPLETION_MARKER_START);
-
-    if !already_sourced {
-        let mut updated = existing;
-        if !updated.is_empty() && !updated.ends_with('\n') {
-            updated.push('\n');
-        }
-        updated.push_str(BASH_COMPLETION_SOURCE_SNIPPET);
-        fs::write(&bashrc, updated)
+    let updated = ensure_bash_completion_block(&existing);
+    let bashrc_changed = updated != existing;
+    if bashrc_changed {
+        write_atomic(&bashrc, updated.as_bytes())
             .with_context(|| format!("failed to update {}", bashrc.display()))?;
     }
 
     println!("Installed bash completion to {}", install_path.display());
-    println!(
-        "Ensured rsdb completion is sourced from {}",
-        bashrc.display()
-    );
+    if bashrc_changed {
+        println!(
+            "Updated rsdb completion source block in {}",
+            bashrc.display()
+        );
+    } else {
+        println!(
+            "rsdb completion already sourced from {}",
+            bashrc.display()
+        );
+    }
     println!(
         "Open a new shell or run: source \"{}\"",
         bashrc.display()
     );
+    Ok(())
+}
+
+/// Strip every existing rsdb completion block (including orphaned markers)
+/// from `existing` and append the canonical block at the end. Idempotent:
+/// repeated calls converge on the same output.
+fn ensure_bash_completion_block(existing: &str) -> String {
+    let mut out = String::new();
+    let mut in_block = false;
+    for line in existing.lines() {
+        let trimmed = line.trim_end();
+        if !in_block && trimmed == BASH_COMPLETION_MARKER_START {
+            in_block = true;
+            continue;
+        }
+        if in_block {
+            if trimmed == BASH_COMPLETION_MARKER_END {
+                in_block = false;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(BASH_COMPLETION_SOURCE_SNIPPET);
+    out
+}
+
+/// Write `contents` to `path` via a same-directory tempfile + rename so a
+/// crash mid-write cannot leave the destination half-written.
+fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| anyhow!("path has no parent directory: {}", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("path has no file name: {}", path.display()))?;
+    let pid = std::process::id();
+    let nano = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let temp_path = parent.join(format!(".{file_name}.rsdb-tmp.{pid}.{nano}"));
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .with_context(|| format!("failed to create temp file {}", temp_path.display()))?;
+        file.write_all(contents).with_context(|| {
+            format!("failed to write temp file {}", temp_path.display())
+        })?;
+    }
+    if let Err(err) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to rename {} to {}",
+                temp_path.display(),
+                path.display()
+            )
+        });
+    }
     Ok(())
 }
 
@@ -5878,5 +5947,102 @@ mod tests {
 
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].device_name, "TestDevice");
+    }
+
+    #[test]
+    fn render_bash_completion_contains_clap_function_and_dispatch_guard() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let bin = cmd.get_name().to_string();
+        let bytes = render_completion_script(clap_complete::Shell::Bash, &mut cmd, &bin);
+        let script = std::str::from_utf8(&bytes).expect("bash output is utf8");
+
+        assert!(
+            script.contains("_rsdb()"),
+            "clap_complete must still emit a `_rsdb()` function for the bash shim to wrap"
+        );
+        assert!(
+            script.contains("_rsdb_dispatch()"),
+            "shim must define _rsdb_dispatch"
+        );
+        assert!(
+            script.contains("declare -F _rsdb"),
+            "shim must guard the `complete -F _rsdb_dispatch` registration on `_rsdb` existing"
+        );
+        assert!(
+            script.contains("complete -F _rsdb_dispatch"),
+            "shim must register the dispatch wrapper for `rsdb`"
+        );
+    }
+
+    #[test]
+    fn render_zsh_completion_omits_bash_shim() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let bin = cmd.get_name().to_string();
+        let bytes = render_completion_script(clap_complete::Shell::Zsh, &mut cmd, &bin);
+        let script = std::str::from_utf8(&bytes).expect("zsh output is utf8");
+        assert!(script.contains("#compdef rsdb"));
+        assert!(
+            !script.contains("_rsdb_dispatch"),
+            "non-bash shells should not receive the bash-only routing shim"
+        );
+    }
+
+    #[test]
+    fn ensure_bash_completion_block_appends_to_empty_bashrc() {
+        let updated = ensure_bash_completion_block("");
+        assert_eq!(updated, BASH_COMPLETION_SOURCE_SNIPPET);
+    }
+
+    #[test]
+    fn ensure_bash_completion_block_is_idempotent() {
+        let once = ensure_bash_completion_block("export FOO=1\n");
+        let twice = ensure_bash_completion_block(&once);
+        assert_eq!(once, twice);
+        assert_eq!(
+            once.matches(BASH_COMPLETION_MARKER_START).count(),
+            1,
+            "only one rsdb block should remain"
+        );
+    }
+
+    #[test]
+    fn ensure_bash_completion_block_repairs_orphan_start_marker() {
+        // The bug Codex flagged: the previous installer treated a stray
+        // start marker as "already installed" and left the user with a
+        // permanently broken source block.
+        let broken = format!("export FOO=1\n{}\n", BASH_COMPLETION_MARKER_START);
+        let updated = ensure_bash_completion_block(&broken);
+        assert!(!updated.contains("rsdb-completion.bash") || updated.contains("source "));
+        assert_eq!(
+            updated.matches(BASH_COMPLETION_MARKER_START).count(),
+            1,
+            "orphan start marker should be replaced by the canonical block"
+        );
+        assert!(
+            updated.contains(BASH_COMPLETION_MARKER_END),
+            "repaired output must contain the end marker"
+        );
+        assert!(updated.starts_with("export FOO=1\n"));
+    }
+
+    #[test]
+    fn ensure_bash_completion_block_replaces_stale_block_content() {
+        let stale = format!(
+            "alpha\n{}\nold contents\n{}\nbeta\n",
+            BASH_COMPLETION_MARKER_START, BASH_COMPLETION_MARKER_END
+        );
+        let updated = ensure_bash_completion_block(&stale);
+        assert!(!updated.contains("old contents"));
+        assert!(updated.starts_with("alpha\nbeta\n"));
+        assert!(updated.ends_with(BASH_COMPLETION_SOURCE_SNIPPET));
+    }
+
+    #[test]
+    fn ensure_bash_completion_block_preserves_pre_block_content_without_trailing_newline() {
+        let updated = ensure_bash_completion_block("export FOO=1");
+        assert!(updated.starts_with("export FOO=1\n"));
+        assert!(updated.ends_with(BASH_COMPLETION_SOURCE_SNIPPET));
     }
 }

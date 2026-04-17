@@ -3,12 +3,25 @@
 # file (or the merged script printed by `rsdb completions bash`) from
 # your bash startup; it overrides clap's `complete -F _rsdb rsdb`.
 
+# Scan the entire command line for --target VAL or --target=VAL, ignoring
+# the word currently under the cursor. Picks up values placed both before
+# and after positional arguments.
 _rsdb_target_from_words() {
-    local i
-    for (( i=2; i<COMP_CWORD; i++ )); do
-        if [[ "${COMP_WORDS[i]}" == "--target" ]] && (( i + 1 < COMP_CWORD )); then
-            printf '%s' "${COMP_WORDS[i+1]}"
+    local i word next total=${#COMP_WORDS[@]}
+    for (( i=2; i<total; i++ )); do
+        (( i == COMP_CWORD )) && continue
+        word="${COMP_WORDS[i]}"
+        if [[ "$word" == --target=* ]]; then
+            printf '%s' "${word#--target=}"
             return 0
+        fi
+        if [[ "$word" == "--target" ]]; then
+            next=$((i + 1))
+            (( next == COMP_CWORD )) && continue
+            if (( next < total )); then
+                printf '%s' "${COMP_WORDS[next]}"
+                return 0
+            fi
         fi
     done
 }
@@ -89,22 +102,29 @@ _rsdb_dispatch() {
         return
     fi
 
+    # Path completion is keyed on positional index, not on whether $cur
+    # looks absolute. Push: 1st positional = local source, all later
+    # positionals = remote destination (the multi-source push case is
+    # rare; users tab the destination, then type extra sources by hand).
+    # Pull: inverted. This makes relative remote destinations like
+    # `tmp/foo` or relative local destinations like `./out` complete
+    # correctly without spelling-based heuristics.
     case "$cmd" in
         push)
             n="$(_rsdb_path_arg_count)"
-            if [[ "$cur" == /* ]] || (( n >= 1 && ${#cur} == 0 )); then
-                _rsdb_complete_remote "$cur"
-            else
+            if (( n == 0 )); then
                 _rsdb_complete_local "$cur"
+            else
+                _rsdb_complete_remote "$cur"
             fi
             return
             ;;
         pull)
             n="$(_rsdb_path_arg_count)"
-            if (( n >= 1 && ${#cur} == 0 )) || [[ "$cur" == .* || "$cur" == \~* ]]; then
-                _rsdb_complete_local "$cur"
-            else
+            if (( n == 0 )); then
                 _rsdb_complete_remote "$cur"
+            else
+                _rsdb_complete_local "$cur"
             fi
             return
             ;;
@@ -117,4 +137,10 @@ _rsdb_dispatch() {
     _rsdb "$@"
 }
 
-complete -F _rsdb_dispatch -o bashdefault -o default rsdb
+# clap_complete generates a `_rsdb` function for the binary. If the
+# generated output ever changes that function name, fall back to
+# whatever clap registered instead of replacing it with a wrapper that
+# would call an undefined function on every Tab.
+if declare -F _rsdb >/dev/null 2>&1; then
+    complete -F _rsdb_dispatch -o bashdefault -o default rsdb
+fi
