@@ -2559,22 +2559,7 @@ fn spawn_pipe_shell(
     shell: &str,
     home: &str,
 ) -> Result<(String, tokio::process::Child)> {
-    let (display_command, program, argv) = match command {
-        Some(command) if !command.trim().is_empty() => {
-            let command_line = join_shell_command(&command, &args);
-            (
-                format!("{shell} -lc {command_line}"),
-                shell.to_string(),
-                vec!["-lc".to_string(), command_line],
-            )
-        }
-        Some(_) => bail!("shell command must not be empty"),
-        None => (
-            format!("{shell} -l -i"),
-            shell.to_string(),
-            vec!["-l".to_string(), "-i".to_string()],
-        ),
-    };
+    let (display_command, program, argv) = build_shell_invocation(command.as_deref(), &args, shell)?;
 
     let mut child = Command::new(&program);
     child.args(&argv);
@@ -2598,22 +2583,7 @@ fn spawn_pty_shell(
     shell: &str,
     home: &str,
 ) -> Result<(String, tokio::process::Child, StdFile)> {
-    let (display_command, program, argv) = match command {
-        Some(command) if !command.trim().is_empty() => {
-            let command_line = join_shell_command(&command, &args);
-            (
-                format!("{shell} -lc {command_line}"),
-                shell.to_string(),
-                vec!["-lc".to_string(), command_line],
-            )
-        }
-        Some(_) => bail!("shell command must not be empty"),
-        None => (
-            format!("{shell} -l -i"),
-            shell.to_string(),
-            vec!["-l".to_string(), "-i".to_string()],
-        ),
-    };
+    let (display_command, program, argv) = build_shell_invocation(command.as_deref(), &args, shell)?;
 
     let winsize = shell_winsize(rows, cols);
     let pty = openpty(None, winsize.as_ref())
@@ -2836,6 +2806,37 @@ fn join_shell_command(command: &str, args: &[String]) -> String {
         .join(" ")
 }
 
+fn build_shell_command_line(command: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        command.to_string()
+    } else {
+        join_shell_command(command, args)
+    }
+}
+
+fn build_shell_invocation(
+    command: Option<&str>,
+    args: &[String],
+    shell: &str,
+) -> Result<(String, String, Vec<String>)> {
+    match command {
+        Some(command) if !command.trim().is_empty() => {
+            let command_line = build_shell_command_line(command, args);
+            Ok((
+                format!("{shell} -lc {command_line}"),
+                shell.to_string(),
+                vec!["-lc".to_string(), command_line],
+            ))
+        }
+        Some(_) => bail!("shell command must not be empty"),
+        None => Ok((
+            format!("{shell} -l -i"),
+            shell.to_string(),
+            vec!["-l".to_string(), "-i".to_string()],
+        )),
+    }
+}
+
 fn shell_quote(value: &str) -> String {
     if value.is_empty() {
         return "''".to_string();
@@ -2887,4 +2888,119 @@ fn file_mode(metadata: &std::fs::Metadata) -> u32 {
 #[cfg(not(unix))]
 fn file_mode(_metadata: &std::fs::Metadata) -> u32 {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_shell_command_line, build_shell_invocation, join_shell_command, shell_quote,
+    };
+
+    fn s(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn shell_quote_leaves_safe_tokens_unchanged() {
+        assert_eq!(shell_quote("ls"), "ls");
+        assert_eq!(shell_quote("/tmp/test.txt"), "/tmp/test.txt");
+        assert_eq!(shell_quote("user@host:/path"), "user@host:/path");
+        assert_eq!(shell_quote("v1.2.3-rc+build"), "v1.2.3-rc+build");
+    }
+
+    #[test]
+    fn shell_quote_wraps_tokens_with_metacharacters() {
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("hello world"), "'hello world'");
+        assert_eq!(shell_quote("a;b"), "'a;b'");
+        assert_eq!(shell_quote("a|b"), "'a|b'");
+        assert_eq!(shell_quote("a$b"), "'a$b'");
+    }
+
+    #[test]
+    fn shell_quote_escapes_embedded_single_quote() {
+        assert_eq!(shell_quote("it's"), "'it'\"'\"'s'");
+    }
+
+    #[test]
+    fn join_shell_command_quotes_every_token() {
+        assert_eq!(join_shell_command("echo", &s(&[])), "echo");
+        assert_eq!(
+            join_shell_command("echo", &s(&["hello", "world"])),
+            "echo hello world"
+        );
+        assert_eq!(
+            join_shell_command("echo", &s(&["hello world"])),
+            "echo 'hello world'"
+        );
+    }
+
+    #[test]
+    fn build_shell_command_line_passes_preformed_command_through() {
+        assert_eq!(
+            build_shell_command_line("chsmack -a _ /tmp/test.txt", &[]),
+            "chsmack -a _ /tmp/test.txt"
+        );
+        assert_eq!(build_shell_command_line("ls", &[]), "ls");
+        assert_eq!(
+            build_shell_command_line("echo hello world", &[]),
+            "echo hello world"
+        );
+        assert_eq!(
+            build_shell_command_line("find /tmp -name '*.log' | xargs rm", &[]),
+            "find /tmp -name '*.log' | xargs rm"
+        );
+    }
+
+    #[test]
+    fn build_shell_command_line_quotes_separate_argv() {
+        assert_eq!(
+            build_shell_command_line("echo", &s(&["hello", "world"])),
+            "echo hello world"
+        );
+        assert_eq!(
+            build_shell_command_line("echo", &s(&["hello world"])),
+            "echo 'hello world'"
+        );
+        assert_eq!(
+            build_shell_command_line("chsmack", &s(&["-a", "_", "/tmp/test.txt"])),
+            "chsmack -a _ /tmp/test.txt"
+        );
+    }
+
+    #[test]
+    fn build_shell_invocation_preformed_command_is_not_requoted() {
+        let (display, program, argv) =
+            build_shell_invocation(Some("chsmack -a _ /tmp/test.txt"), &[], "/bin/bash").unwrap();
+        assert_eq!(program, "/bin/bash");
+        assert_eq!(
+            argv,
+            vec!["-lc".to_string(), "chsmack -a _ /tmp/test.txt".to_string()]
+        );
+        assert_eq!(display, "/bin/bash -lc chsmack -a _ /tmp/test.txt");
+    }
+
+    #[test]
+    fn build_shell_invocation_argv_form_quotes_each_token() {
+        let (_, program, argv) =
+            build_shell_invocation(Some("echo"), &s(&["hello world"]), "/bin/sh").unwrap();
+        assert_eq!(program, "/bin/sh");
+        assert_eq!(argv, vec!["-lc".to_string(), "echo 'hello world'".to_string()]);
+    }
+
+    #[test]
+    fn build_shell_invocation_none_means_interactive_login() {
+        let (display, program, argv) = build_shell_invocation(None, &[], "/bin/bash").unwrap();
+        assert_eq!(program, "/bin/bash");
+        assert_eq!(argv, vec!["-l".to_string(), "-i".to_string()]);
+        assert_eq!(display, "/bin/bash -l -i");
+    }
+
+    #[test]
+    fn build_shell_invocation_rejects_blank_command() {
+        let err = build_shell_invocation(Some(""), &[], "/bin/bash").unwrap_err();
+        assert!(err.to_string().contains("must not be empty"));
+        let err = build_shell_invocation(Some("   \t"), &[], "/bin/bash").unwrap_err();
+        assert!(err.to_string().contains("must not be empty"));
+    }
 }
