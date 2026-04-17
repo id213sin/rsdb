@@ -1672,6 +1672,7 @@ where
         &ControlResponse::PullComplete { bytes_sent },
     )
     .await?;
+    writer.flush().await?;
     Ok(())
 }
 
