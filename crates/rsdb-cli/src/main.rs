@@ -4940,15 +4940,21 @@ async fn probe_ping(addr: &str) -> Result<ControlResponse> {
         .set_nodelay(true)
         .context("failed to set TCP_NODELAY")?;
     let mut stream: BoxedConnectionStream = Box::new(stream);
-    write_json_frame(
-        &mut stream,
-        FrameKind::Request,
-        REQUEST_ID,
-        &ControlRequest::Ping,
-    )
+    // Bound write + read so a peer that accepts TCP but never replies
+    // (stalled daemon, non-rsdb listener) cannot hang `rsdb devices`.
+    timeout(Duration::from_secs(1), async {
+        write_json_frame(
+            &mut stream,
+            FrameKind::Request,
+            REQUEST_ID,
+            &ControlRequest::Ping,
+        )
+        .await
+        .context("failed to send ping")?;
+        read_response(&mut stream).await
+    })
     .await
-    .context("failed to send ping")?;
-    read_response(&mut stream).await
+    .context("ping timed out")?
 }
 
 async fn complete_remote_edit_path(addr: &str, partial: &str) -> Result<Vec<String>> {
@@ -6125,5 +6131,28 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn probe_ping_times_out_when_peer_never_replies() {
+        let listener = tokio::net::TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("listener should bind");
+        let addr = listener.local_addr().expect("local addr");
+        let accepted = tokio::spawn(async move {
+            let _ = listener.accept().await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let started = Instant::now();
+        let result = probe_ping(&addr.to_string()).await;
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err(), "expected timeout error, got {result:?}");
+        assert!(
+            elapsed < Duration::from_millis(2500),
+            "probe_ping should return within ~1s, elapsed {elapsed:?}"
+        );
+        accepted.abort();
     }
 }
