@@ -2580,6 +2580,7 @@ fn spawn_pipe_shell(
     child.stdin(Stdio::piped());
     child.stdout(Stdio::piped());
     child.stderr(Stdio::piped());
+    child.kill_on_drop(true);
 
     let child = child
         .spawn()
@@ -2620,6 +2621,7 @@ fn spawn_pty_shell(
             Ok(())
         });
     }
+    child.kill_on_drop(true);
 
     let child = child
         .spawn()
