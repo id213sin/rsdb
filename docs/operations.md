@@ -151,11 +151,17 @@ Fine-grained control:
 
 ## CLI Completion
 
-Entry point: `./scripts/install-completions.sh`
+Entry point: `rsdb completions <shell> [--install]`
 
-Current behavior:
-
-- copies `scripts/rsdb-completion.bash` to
-  `$XDG_CONFIG_HOME/rsdb/rsdb-completion.bash`
-- appends a guarded source block to `~/.bashrc`
-- completion coverage today is only for `rsdb edit`
+- `rsdb completions bash --install` writes the merged script to
+  `$XDG_CONFIG_HOME/rsdb/rsdb-completion.bash` and appends a guarded
+  source block to `~/.bashrc`.
+- Without `--install` the subcommand prints the script to stdout for any
+  shell `clap_complete` supports (bash, zsh, fish, powershell, elvish).
+- Static subcommand and flag completion is generated from the clap tree;
+  the bash output additionally wraps `_rsdb` to provide path-aware
+  completion for `push`, `pull`, and `edit`. Remote paths come from a
+  hidden `__complete-path` helper that talks to the connected target
+  (no `--target` needed when the registry has a current target).
+- Other shells receive the static clap_complete script only; remote
+  path completion is bash-only today.

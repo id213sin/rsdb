@@ -135,8 +135,17 @@ enum Commands {
         #[arg(value_name = "REMOTE_PATH")]
         path: String,
     },
-    #[command(hide = true, name = "__complete-edit-path")]
-    CompleteEditPath {
+    /// Print or install host shell completion for `rsdb`.
+    Completions {
+        /// Target shell.
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+        /// Install into the user's shell config (bash only).
+        #[arg(long)]
+        install: bool,
+    },
+    #[command(hide = true, name = "__complete-path")]
+    CompletePath {
         #[arg(long, value_name = "ADDR")]
         target: Option<String>,
         #[arg(long, default_value = "")]
@@ -762,8 +771,12 @@ async fn main() -> Result<()> {
             edit_command(target.as_deref(), editor.as_deref(), &path).await?;
             0
         }
-        Commands::CompleteEditPath { target, partial } => {
-            complete_edit_path_command(target.as_deref(), &partial).await?;
+        Commands::Completions { shell, install } => {
+            completions_command(shell, install)?;
+            0
+        }
+        Commands::CompletePath { target, partial } => {
+            complete_path_command(target.as_deref(), &partial).await?;
             0
         }
         Commands::Agent { target, command } => agent_command(target.as_deref(), command).await?,
@@ -3625,11 +3638,108 @@ async fn edit_command(target: Option<&str>, editor: Option<&str>, remote_path: &
     Ok(())
 }
 
-async fn complete_edit_path_command(target: Option<&str>, partial: &str) -> Result<()> {
+async fn complete_path_command(target: Option<&str>, partial: &str) -> Result<()> {
     let addr = resolve_target(target)?;
     for candidate in complete_remote_edit_path(&addr, partial).await? {
         println!("{candidate}");
     }
+    Ok(())
+}
+
+const BASH_COMPLETION_SHIM: &str = include_str!("rsdb-completion-shim.bash");
+const BASH_COMPLETION_MARKER_START: &str = "# >>> rsdb bash completion >>>";
+const BASH_COMPLETION_SOURCE_SNIPPET: &str = r#"# >>> rsdb bash completion >>>
+if [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/rsdb/rsdb-completion.bash" ]; then
+    source "${XDG_CONFIG_HOME:-$HOME/.config}/rsdb/rsdb-completion.bash"
+fi
+# <<< rsdb bash completion <<<
+"#;
+
+fn completions_command(shell: clap_complete::Shell, install: bool) -> Result<()> {
+    use clap::CommandFactory;
+
+    let mut cmd = Cli::command();
+    let bin = cmd.get_name().to_string();
+
+    if install {
+        if shell != clap_complete::Shell::Bash {
+            bail!(
+                "--install is only supported for bash; pipe `rsdb completions {shell}` into your shell config manually"
+            );
+        }
+        return install_bash_completion(&mut cmd, &bin);
+    }
+
+    let script = render_completion_script(shell, &mut cmd, &bin);
+    std::io::stdout()
+        .write_all(script.as_slice())
+        .context("failed to write completion script to stdout")?;
+    Ok(())
+}
+
+fn render_completion_script(
+    shell: clap_complete::Shell,
+    cmd: &mut clap::Command,
+    bin: &str,
+) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::new();
+    clap_complete::generate(shell, cmd, bin, &mut buf);
+    if shell == clap_complete::Shell::Bash {
+        if !buf.ends_with(b"\n") {
+            buf.push(b'\n');
+        }
+        buf.extend_from_slice(BASH_COMPLETION_SHIM.as_bytes());
+    }
+    buf
+}
+
+fn install_bash_completion(cmd: &mut clap::Command, bin: &str) -> Result<()> {
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("HOME must be set to install bash completion"))?;
+    let config_home = env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    let install_dir = config_home.join("rsdb");
+    fs::create_dir_all(&install_dir)
+        .with_context(|| format!("failed to create {}", install_dir.display()))?;
+    let install_path = install_dir.join("rsdb-completion.bash");
+    let script = render_completion_script(clap_complete::Shell::Bash, cmd, bin);
+    fs::write(&install_path, &script)
+        .with_context(|| format!("failed to write {}", install_path.display()))?;
+
+    let bashrc = home.join(".bashrc");
+    let existing = if bashrc.exists() {
+        fs::read_to_string(&bashrc)
+            .with_context(|| format!("failed to read {}", bashrc.display()))?
+    } else {
+        String::new()
+    };
+
+    let already_sourced = existing
+        .lines()
+        .any(|line| line.trim_end() == BASH_COMPLETION_MARKER_START);
+
+    if !already_sourced {
+        let mut updated = existing;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(BASH_COMPLETION_SOURCE_SNIPPET);
+        fs::write(&bashrc, updated)
+            .with_context(|| format!("failed to update {}", bashrc.display()))?;
+    }
+
+    println!("Installed bash completion to {}", install_path.display());
+    println!(
+        "Ensured rsdb completion is sourced from {}",
+        bashrc.display()
+    );
+    println!(
+        "Open a new shell or run: source \"{}\"",
+        bashrc.display()
+    );
     Ok(())
 }
 

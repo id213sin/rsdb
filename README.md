@@ -97,8 +97,10 @@ commands if the service does not come back cleanly.
   `./scripts/test/rsdb-regression.sh`
 - Run machine-facing agent regression smoke against a device:
   `./scripts/test/rsdb-agent-regression.sh`
-- Install bash completion:
-  `./scripts/install-completions.sh`
+- Install bash completion (writes to `$XDG_CONFIG_HOME/rsdb/` and edits
+  `~/.bashrc`): `rsdb completions bash --install`
+- Print a completion script for any supported shell: `rsdb completions
+  <bash|zsh|fish|powershell|elvish>` (pipe into your shell's config).
 
 There is no checked-in GitHub release automation script in this repo today.
 

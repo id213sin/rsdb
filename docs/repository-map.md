@@ -41,8 +41,10 @@ Snapshot date: 2026-04-11
 - `scripts/test/rsdb-agent-regression.sh`: live machine-facing smoke test
 - `scripts/test/local-loopback-smoke.sh`: local harness that runs workspace
   tests plus both smoke suites against a loopback daemon
-- `scripts/install-completions.sh` and `scripts/rsdb-completion.bash`:
-  static bash completion install path for `rsdb edit`
+- Shell completion is built into the CLI as `rsdb completions <shell>
+  [--install]`. The bash shim lives at
+  `crates/rsdb-cli/src/rsdb-completion-shim.bash` and is embedded via
+  `include_str!`.
 
 ## Docs
 
